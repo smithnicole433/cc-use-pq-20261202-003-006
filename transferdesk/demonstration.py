@@ -35,6 +35,8 @@ def roster(now):
         ("carrier-desk", "demo-carrier", "dispatcher"),
         ("carrier-driver", "demo-carrier", "driver"),
         ("carrier-escort", "demo-carrier", "escort"),
+        ("backup-driver", "demo-carrier", "driver"),
+        ("backup-escort", "demo-carrier", "escort"),
         ("home-receiver", "demo-home", "receiver"),
     ]
     return {
@@ -46,14 +48,19 @@ def roster(now):
             {"code": code, "employer": employer, "role": role, "display": f"合成人员 {code}"}
             for code, employer, role in people
         ],
-        "vehicles": [{"code": "demo-van", "carrier": "demo-carrier", "label": "演示照护车",
-                      "capabilities": ["stretcher", "lift"]}],
+        "vehicles": [
+            {"code": "demo-van", "carrier": "demo-carrier", "label": "演示照护车",
+             "capabilities": ["stretcher", "lift"]},
+            {"code": "alt-van", "carrier": "demo-carrier", "label": "备用照护车",
+             "capabilities": ["stretcher", "lift"]},
+        ],
         "worker_certificates": [
             {"code": "cert-" + code, "worker": code, "start": now - 3600, "finish": now + 86_400}
             for code, _, _ in people
         ],
         "vehicle_certificates": [
-            {"code": "cert-demo-van", "vehicle": "demo-van", "start": now - 3600, "finish": now + 86_400},
+            {"code": f"cert-{code}", "vehicle": code, "start": now - 3600, "finish": now + 86_400}
+            for code in ("demo-van", "alt-van")
         ],
     }
 
@@ -64,6 +71,16 @@ def ensure(condition, problem):
 
 
 def play(gateway, client, now):
+    # 机构规则：最长连续工作 4 小时、最短连续休息 30 分钟，自当前时点约束新签认。
+    client["carrier-desk"].execute("configure-duty-rule", "duty-rule-v1", {
+        "max_work_seconds": 4 * 3600, "min_rest_seconds": 1800, "effective_from": now,
+    })
+    for worker in ("carrier-driver", "carrier-escort", "backup-driver", "backup-escort"):
+        client["carrier-desk"].execute("record-rest", f"rest-{worker}", {
+            "rest": f"rest-{worker}", "worker": worker,
+            "start": now - 3700, "finish": now - 100,
+        })
+        client[worker].execute("sign-on", f"duty-{worker}", {"duty": f"duty-{worker}"})
     request = {
         "code": "demo-trip", "destination": "demo-home", "receiver": "home-receiver",
         "patient_alias": "samplea097", "carrier": "demo-carrier",
@@ -114,8 +131,55 @@ def play(gateway, client, now):
     proof = gateway.inspect()
     ensure(proof["ok"] and view["stage"] == "delivered" and view["custody_org"] == "demo-home",
            "到达阶段或离线核验有误")
+    delay = demonstrate_delayed_swap(gateway, client, gateway.clock)
     return {"final": view, "pickup": pickup, "arrival": arrival,
-            "interruption": {"holder": held["custody_org"], "reason": held["hold_reason"]}, "audit": proof}
+            "interruption": {"holder": held["custody_org"], "reason": held["hold_reason"]},
+            "delayed_swap": delay, "audit": gateway.inspect()}
+
+
+def demonstrate_delayed_swap(gateway, client, clock):
+    """同一排班下，交通延误使原班组超工时，调度按证据换用替班班组。"""
+    start = clock() + 20_000
+    client["ward-planner"].execute("request-trip", "create-later-order", {
+        "code": "demo-later-trip", "destination": "demo-home", "receiver": "home-receiver",
+        "patient_alias": "samplea097", "carrier": "demo-carrier",
+        "window_start": start, "window_end": start + 7200, "equipment": ["stretcher"],
+    })
+    clock.value = start
+    # 原班组没有新的合格休息且连续工时超限：旧确认不得继续起运。
+    try:
+        client["carrier-desk"].execute("assign-crew", "assign-later-crew", {
+            "trip": "demo-later-trip", "version": 1, "plan": "plan-later-old",
+            "driver": "carrier-driver", "escort": "carrier-escort", "vehicle": "alt-van",
+        })
+    except Fault as exc:
+        ensure(exc.code == "continuous_work_exceeded", "延误班组的连续工时问题未被识别")
+    else:
+        raise RuntimeError("延误班组被错误允许起运")
+    # 替班班组先结束原值勤，由调度核定一段已结束的合格连续休息，再分别重新确认在岗。
+    for worker in ("backup-driver", "backup-escort"):
+        client[worker].execute("sign-off", f"sign-off-{worker}", {"duty": f"duty-{worker}"})
+    clock.value = start + 1900
+    client["carrier-desk"].execute("record-rest", "rest-backup-driver-again", {
+        "rest": "rest-backup-driver-again", "worker": "backup-driver",
+        "start": start, "finish": start + 1900,
+    })
+    client["carrier-desk"].execute("record-rest", "rest-backup-escort-again", {
+        "rest": "rest-backup-escort-again", "worker": "backup-escort",
+        "start": start, "finish": start + 1900,
+    })
+    for worker in ("backup-driver", "backup-escort"):
+        client[worker].execute("sign-on", f"sign-on-{worker}", {"duty": f"duty-ready-{worker}"})
+    plan = client["carrier-desk"].execute("assign-crew", "assign-backup-crew", {
+        "trip": "demo-later-trip", "version": 1, "plan": "plan-later-backup",
+        "driver": "backup-driver", "escort": "backup-escort", "vehicle": "alt-van",
+    })
+    ensure(plan["stage"] == "assigned", "替班班组未能建立预留")
+    duty = client["carrier-desk"].execute("view-duty", "view-backup-duty", {"worker": "backup-driver"})
+    ensure(duty["items"][0]["on_duty"] and duty["items"][0]["has_qualifying_rest"],
+           "替班班组缺少在岗或休息证据")
+    return {"blocked_crew": ["carrier-driver", "carrier-escort"],
+            "replacement": ["backup-driver", "backup-escort"], "plan": plan["plan"]}
 
 
 def run():
@@ -135,7 +199,7 @@ def run():
                 for row in manifest["workers"]:
                     code = row["code"]
                     bundle = service.issue_badge({"code": "badge-" + code, "worker": code,
-                                                  "valid_until": clock() + 7200})
+                                                  "valid_until": clock() + 172_800})
                     clients[code] = Client(server.server_port, decode_badge(bundle))
                 return play(service, clients, clock())
             finally:

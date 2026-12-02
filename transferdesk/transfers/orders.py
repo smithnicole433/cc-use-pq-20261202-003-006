@@ -151,5 +151,6 @@ def summary(row):
         "carrier": row["carrier"], "window_start": row["window_start"], "window_end": row["window_end"],
         "equipment": json.loads(row["equipment"]), "stage": row["stage"], "version": row["version"],
         "custody_org": row["custody_org"], "suspended": bool(row["suspended"]),
+        "suspend_reason": row["suspend_reason"],
         "changed_at": row["changed_at"],
     }

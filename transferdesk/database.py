@@ -6,7 +6,7 @@ import sqlite3
 
 from .contract import Fault
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 SCHEMA = """
 CREATE TABLE employers(
     code TEXT PRIMARY KEY,
@@ -199,6 +199,62 @@ CREATE TABLE actions(
     decided_at INTEGER NOT NULL,
     PRIMARY KEY(worker,identifier)
 );
+CREATE TABLE duty_rules(
+    carrier TEXT NOT NULL REFERENCES employers(code),
+    version INTEGER NOT NULL,
+    max_work_seconds INTEGER NOT NULL CHECK(max_work_seconds BETWEEN 1 AND 86400),
+    min_rest_seconds INTEGER NOT NULL CHECK(min_rest_seconds BETWEEN 1 AND 86400),
+    effective_from INTEGER NOT NULL,
+    dispatcher TEXT NOT NULL REFERENCES workers(code),
+    badge TEXT NOT NULL REFERENCES badges(code),
+    recorded_at INTEGER NOT NULL,
+    PRIMARY KEY(carrier,version)
+);
+CREATE INDEX duty_rule_time_idx ON duty_rules(carrier,effective_from);
+CREATE TABLE duty_periods(
+    code TEXT PRIMARY KEY,
+    worker TEXT NOT NULL REFERENCES workers(code),
+    carrier TEXT NOT NULL REFERENCES employers(code),
+    badge TEXT NOT NULL REFERENCES badges(code),
+    certificate TEXT NOT NULL REFERENCES worker_certificates(code),
+    started_at INTEGER NOT NULL,
+    ended_at INTEGER,
+    recorded_at INTEGER NOT NULL
+);
+CREATE INDEX duty_period_worker_idx ON duty_periods(worker,started_at);
+CREATE TABLE rest_periods(
+    code TEXT PRIMARY KEY,
+    worker TEXT NOT NULL REFERENCES workers(code),
+    carrier TEXT NOT NULL REFERENCES employers(code),
+    start INTEGER NOT NULL,
+    finish INTEGER NOT NULL CHECK(finish > start),
+    dispatcher TEXT NOT NULL REFERENCES workers(code),
+    badge TEXT NOT NULL REFERENCES badges(code),
+    next_available_at INTEGER,
+    recorded_at INTEGER NOT NULL
+);
+CREATE INDEX rest_period_worker_idx ON rest_periods(worker,start,finish);
+CREATE TABLE duty_reviews(
+    code TEXT PRIMARY KEY,
+    trip TEXT NOT NULL REFERENCES trips(code),
+    plan TEXT NOT NULL REFERENCES plans(code),
+    carrier TEXT NOT NULL REFERENCES employers(code),
+    dispatcher TEXT NOT NULL REFERENCES workers(code),
+    badge TEXT NOT NULL REFERENCES badges(code),
+    reason TEXT NOT NULL,
+    recorded_at INTEGER NOT NULL,
+    UNIQUE(trip)
+);
+CREATE TRIGGER duty_rule_immutable_update BEFORE UPDATE ON duty_rules
+BEGIN SELECT RAISE(ABORT,'immutable'); END;
+CREATE TRIGGER duty_rule_immutable_delete BEFORE DELETE ON duty_rules
+BEGIN SELECT RAISE(ABORT,'immutable'); END;
+CREATE TRIGGER rest_immutable_delete BEFORE DELETE ON rest_periods
+BEGIN SELECT RAISE(ABORT,'immutable'); END;
+CREATE TRIGGER duty_review_immutable_update BEFORE UPDATE ON duty_reviews
+BEGIN SELECT RAISE(ABORT,'immutable'); END;
+CREATE TRIGGER duty_review_immutable_delete BEFORE DELETE ON duty_reviews
+BEGIN SELECT RAISE(ABORT,'immutable'); END;
 """
 
 

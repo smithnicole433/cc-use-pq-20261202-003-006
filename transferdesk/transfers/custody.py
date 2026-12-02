@@ -3,7 +3,7 @@
 from ..contract import clash, deny, identifier, missing, obj, patient_handle
 from ..credentials import proof, registry
 from ..evidence import ledger, receipts
-from . import dispatch, orders
+from . import dispatch, duty, orders
 
 CEREMONY_TTL = 180
 KINDS = {"pickup": "ready", "arrival": "in_care"}
@@ -38,6 +38,10 @@ def ready(cx, now, trip, kind):
     current = dispatch.current_plan(cx, trip)
     if kind == "pickup" and dispatch.occupied_now(cx, trip, current):
         clash("care_already_assumed", "本组乘务人员或车辆仍在承担上一单照护")
+    if kind == "pickup":
+        # 起运前最后一道证据核验：本人在岗、核定休息、连续工时与未结照护。
+        duty.gate(cx, current["driver"], now, carrier=trip["carrier"])
+        duty.gate(cx, current["escort"], now, carrier=trip["carrier"])
     if dispatch.qualifications(cx, now, current):
         clash("plan_qualification_changed", "当前人员或车辆资格已变化")
     if len(dispatch.stable_acknowledgments(cx, now, current)) != 2:

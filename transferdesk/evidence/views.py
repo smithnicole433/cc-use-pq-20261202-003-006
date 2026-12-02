@@ -1,7 +1,7 @@
 """按岗位呈现转运工作清单、床旁代号与接收事实。"""
 
 from ..contract import STAGES, deny, identifier, integer, missing, obj, selection
-from ..transfers import dispatch, orders
+from ..transfers import dispatch, duty, orders
 from . import receipts
 
 
@@ -62,6 +62,16 @@ def trip_projection(cx, now, who, trip):
                 "driver" if item["worker"] == current["driver"] else "escort"
                 for item in dispatch.stable_acknowledgments(cx, now, current)
             )
+            result["plan"]["duty"] = {
+                role: {
+                    "on_duty": duty.active_duty(cx, current[role], now) is not None,
+                    "in_care": duty.open_care(cx, current[role], now),
+                    "continuous_work_seconds": duty.continuous_work(
+                        cx, current[role], duty.rule_at(cx, trip["carrier"], now), now,
+                    ),
+                }
+                for role in ("driver", "escort")
+            }
     return result
 
 

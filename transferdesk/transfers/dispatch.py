@@ -5,7 +5,7 @@ import json
 from ..contract import clash, deny, identifier, missing, obj
 from ..credentials import proof, registry
 from ..evidence import ledger
-from . import orders
+from . import duty, orders
 
 
 def plan(cx, code):
@@ -58,6 +58,21 @@ def resources_for(cx, trip, now, driver, escort, vehicle, *, refresh=False):
     )
     if overlaps(cx, trip, driver, escort, vehicle):
         clash("resource_reserved", "人员或车辆已有重叠派遣或正在照护")
+    # 未来窗口允许提前排班；办理时（窗口已开始或在途复核）才用实际休息与照护事实重核。
+    if at <= now:
+        if refresh:
+            # 在途刷新保留本单照护：仍须本人在岗且没有另一单照护；
+            # 连续工时若超限，须先走机构复核授权留因。
+            reviewed = cx.execute(
+                "SELECT 1 FROM duty_reviews WHERE trip=? LIMIT 1", (trip["code"],),
+            ).fetchone() is not None
+            for worker in (driver, escort):
+                duty.gate(cx, worker, now, carrier=expected,
+                          exempt_trip=trip["code"] if reviewed else None,
+                          allow_own_care=trip["code"])
+        else:
+            duty.gate(cx, driver, now, carrier=expected)
+            duty.gate(cx, escort, now, carrier=expected)
     return first, first_cert, second, second_cert, unit, unit_cert
 
 
@@ -152,6 +167,11 @@ def affirm(cx, now, identity, data):
         clash("plan_changed", "派遣编号已变更")
     if identity.role not in {"driver", "escort"} or current[identity.role] != identity.worker:
         deny()
+    # 办理时按实际休息和上一个照护责任的结束时刻重新核实，旧确认不能继续起运。
+    if trip["window_start"] <= now or trip["stage"] == "in_care":
+        exempt = trip["code"] if trip["stage"] == "in_care" else None
+        duty.gate(cx, identity.worker, now, carrier=trip["carrier"], exempt_trip=exempt,
+                  allow_own_care=trip["code"] if trip["stage"] == "in_care" else None)
     reason = qualifications(cx, now, current)
     if reason or identity.certificate != current[f"{identity.role}_certificate"]:
         clash("plan_qualification_changed", "派遣资格已变化，请联系调度重新核验")

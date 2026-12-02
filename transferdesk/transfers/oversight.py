@@ -1,9 +1,9 @@
 """在资格和名册变化后判定可继续办理的责任范围。"""
 
-from ..contract import clash, deny, identifier, obj, revision
+from ..contract import Fault, clash, deny, identifier, obj, revision
 from ..credentials import proof, registry
 from ..evidence import ledger
-from . import custody, dispatch, orders
+from . import custody, dispatch, duty, orders
 
 
 def mark(cx, now, trip, first_reason, actor):
@@ -89,6 +89,19 @@ def retire_badge(cx, now, badge):
     return outcome | {"interrupted_stamps": closed, "affected_trips": changed}
 
 
+def duty_problem(cx, now, trip, current):
+    """返回当前派遣在值勤/休息/连续工时上的首个问题代码；已留因的在途转运放行。"""
+    reviewed = cx.execute("SELECT 1 FROM duty_reviews WHERE trip=? LIMIT 1", (trip["code"],)).fetchone()
+    for role in ("driver", "escort"):
+        try:
+            duty.gate(cx, current[role], now, carrier=trip["carrier"],
+                      exempt_trip=trip["code"] if reviewed else None,
+                      allow_own_care=trip["code"] if trip["stage"] == "in_care" else None)
+        except Fault as exc:
+            return exc.code
+    return None
+
+
 def current_problem(cx, now, trip):
     current = dispatch.current_plan(cx, trip)
     for org in orders.participant_orgs(trip):
@@ -102,9 +115,12 @@ def current_problem(cx, now, trip):
     if now >= trip["window_start"] and not registry.current_certificate(cx, "worker", trip["receiver"], now):
         return "receiver_unqualified"
     if now < trip["window_start"]:
-        # 已签发证书可能在计划开始时才正式有效。
+        # 已签发证书可能在计划开始时才正式有效；值勤资格在办理时再核实。
         return None
     reason = dispatch.qualifications(cx, now, current)
+    if reason:
+        return reason
+    reason = duty_problem(cx, now, trip, current)
     if reason:
         return reason
     if trip["stage"] != "assigned" and len(dispatch.stable_acknowledgments(cx, now, current)) != 2:
@@ -183,7 +199,8 @@ def sweep(cx, now, data):
         reason = current_problem(cx, now, trip)
         if not reason:
             continue
-        if trip["suspend_reason"] == "awaiting_crew" and reason == "crew_confirmation_stale":
+        if trip["suspend_reason"] == "awaiting_crew":
+            # 调度已在处理换班或复核授权，等待新的乘务确认，不重复改写暂缓原因。
             continue
         changed = mark(cx, now, trip, reason, "registry")
         changed_row = orders.fetch(cx, trip["code"])

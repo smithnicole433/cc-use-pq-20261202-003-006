@@ -63,7 +63,8 @@ def inspect(cx):
     related = cx.execute("PRAGMA foreign_key_check").fetchone()
     counts = {
         table: cx.execute(f"SELECT count(*) FROM {table}").fetchone()[0]
-        for table in ("employers", "workers", "trips", "plans", "custody_receipts")
+        for table in ("employers", "workers", "trips", "plans", "custody_receipts",
+                      "duty_periods", "rest_periods", "duty_rules", "duty_reviews")
     }
     problems = []
     for trip in cx.execute("SELECT * FROM trips ORDER BY code"):
@@ -75,6 +76,9 @@ def inspect(cx):
                 break
         if len(problems) >= 40:
             break
+    if len(problems) < 40:
+        for result in check_duty_evidence(cx)[: 40 - len(problems)]:
+            problems.append(result)
     return {
         "ok": bool(chain["valid"] and sqlite_result == "ok" and related is None and not problems),
         "audit": chain, "sqlite_integrity": sqlite_result == "ok", "foreign_keys_valid": related is None,
@@ -108,3 +112,35 @@ def check_receipt_evidence(cx, trip):
         if len(events) != 1 or events[0]["actor"] != fact["second_worker"] or events[0]["at"] != fact["transferred_at"]:
             return issue("receipt_without_event", trip["code"])
     return None
+
+
+def check_duty_evidence(cx):
+    """休息不得覆盖任何值勤、派遣或照护事实；补录冲突应当在写入时就被拒绝。"""
+    problems = []
+    for rest in cx.execute("SELECT * FROM rest_periods ORDER BY code"):
+        worker, start, finish = rest["worker"], rest["start"], rest["finish"]
+        duplicate = cx.execute(
+            "SELECT 1 FROM rest_periods WHERE worker=? AND start<? AND finish>? AND code<>? LIMIT 1",
+            (worker, finish, start, rest["code"]),
+        ).fetchone()
+        if duplicate:
+            problems.append({"kind": "rest_overlap", "trip": rest["code"]})
+            continue
+        duty_hit = cx.execute(
+            """SELECT 1 FROM duty_periods WHERE worker=? AND started_at<?
+               AND COALESCE(ended_at, ?+1)>? LIMIT 1""",
+            (worker, finish, finish, start),
+        ).fetchone()
+        if duty_hit:
+            problems.append({"kind": "rest_overlaps_duty", "trip": rest["code"]})
+            continue
+        care_hit = cx.execute(
+            """SELECT 1 FROM custody_receipts r JOIN plans p ON p.code=r.plan
+               WHERE r.stage='pickup' AND (p.driver=? OR p.escort=?) AND r.transferred_at<?
+                 AND COALESCE((SELECT MIN(x.transferred_at) FROM custody_receipts x
+                               WHERE x.trip=r.trip AND x.stage='arrival'), ?+1)>? LIMIT 1""",
+            (worker, worker, finish, finish, start),
+        ).fetchone()
+        if care_hit:
+            problems.append({"kind": "rest_overlaps_care", "trip": rest["code"]})
+    return problems

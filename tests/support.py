@@ -47,8 +47,6 @@ class Scenario(unittest.TestCase):
         ])
         additions = [
             ("other-dispatcher", "other-carrier", "dispatcher"),
-            ("backup-driver", "demo-carrier", "driver"),
-            ("backup-escort", "demo-carrier", "escort"),
             ("backup-ward", "demo-facility", "ward"),
             ("backup-receiver", "demo-home", "receiver"),
             ("carrier-auditor", "demo-carrier", "auditor"),
@@ -60,17 +58,45 @@ class Scenario(unittest.TestCase):
                 {"code": "cert-" + code, "worker": code, "start": EPOCH - 3600, "finish": EPOCH + 60_000},
             )
         manifest["vehicles"].extend([
-            {"code": "alt-van", "carrier": "demo-carrier", "label": "备用车",
-             "capabilities": ["stretcher", "lift"]},
             {"code": "small-van", "carrier": "demo-carrier", "label": "小型照护车",
              "capabilities": ["wheelchair"]},
         ])
-        for code in ("alt-van", "small-van"):
+        for code in ("small-van",):
             manifest["vehicle_certificates"].append(
                 {"code": "cert-" + code, "vehicle": code, "start": EPOCH - 3600, "finish": EPOCH + 60_000},
             )
         self.gateway.import_roster(manifest)
         self.badges = {row["code"]: self.badge(row["code"]) for row in manifest["workers"]}
+        self.configure_duty_rules()
+        for worker in ("carrier-driver", "carrier-escort"):
+            self.record_rest(worker, f"rest-{worker}", self.clock() - 3700, self.clock() - 100)
+            self.sign_on(worker, f"duty-{worker}")
+
+    def configure_duty_rules(self, max_work=4 * 3600, min_rest=1800, effective_from=None):
+        return self.act("carrier-desk", "configure-duty-rule", {
+            "max_work_seconds": max_work, "min_rest_seconds": min_rest,
+            "effective_from": effective_from or self.clock(),
+        })
+
+    def record_rest(self, worker, code, start, finish):
+        return self.act("carrier-desk", "record-rest", {
+            "rest": code, "worker": worker, "start": start, "finish": finish,
+        })
+
+    def sign_on(self, worker, code):
+        return self.act(worker, "sign-on", {"duty": code})
+
+    def sign_off(self, worker, code):
+        return self.act(worker, "sign-off", {"duty": code})
+
+    def make_worker_ready(self, driver, escort, prefix):
+        """让替班班组分别证明岗位（证书）、本人在岗与核定休息。"""
+        for worker in (driver, escort):
+            self.record_rest(worker, f"rest-{prefix}-{worker}", self.clock() - 3700, self.clock() - 100)
+            self.sign_on(worker, f"duty-{prefix}-{worker}")
+
+    def duty_view(self, who, **body):
+        return self.act(who, "view-duty", body)
 
     def badge(self, who, code=None, lifetime=36_000):
         result = self.gateway.issue_badge({
